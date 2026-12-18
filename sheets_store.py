@@ -329,23 +329,45 @@ def save_priority_periods(records: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 
 def _encode_staff_row(row: dict) -> list[str]:
+    """スタッフ1名分の辞書を、Googleスプレッドシートの1行分の文字列リストへ変換する。
+
+    (2026/12修正: min_workdays/max_workdaysはst.data_editorのNumberColumn経由だと
+    pandasのfloat64列(値なしはNaN)になるため、以前はここで「値なし」の判定を
+    `val is None` のみで行っていた。pandasのNaNはPythonのNoneとは別物
+    (`is None`はFalseになる)ため判定を素通りし、str(val)で "nan" という文字列、
+    値ありの場合も "16.0" のような小数点付き文字列がそのまま保存されてしまって
+    いた。これにより次回の読み込み時、_decode_staff_row側のint(raw)がこれらの
+    文字列を解釈できずValueErrorとなり、読み込み失敗→デフォルト名簿への
+    差し戻りが起きていた(=保存したはずの変更が次回読み込み時に消える不具合)。
+    pandasのNaNもここで明示的に空文字列として書き出すよう修正した。
+    """
     out = []
     for col in STAFF_COLUMNS:
         val = row.get(col)
+        is_nan = isinstance(val, float) and val != val  # NaN同士は等しくならない
         if col in STAFF_JSON_COLUMNS:
             out.append(json.dumps(val if val is not None else [], ensure_ascii=False))
         elif col in STAFF_DATE_COLUMNS:
             out.append(val.isoformat() if isinstance(val, dt.date) else "")
         elif isinstance(val, bool):
             out.append("TRUE" if val else "FALSE")
-        elif val is None:
+        elif val is None or is_nan:
             out.append("")
+        elif col in ("min_workdays", "max_workdays") and isinstance(val, (int, float)):
+            out.append(str(int(val)))
         else:
             out.append(str(val))
     return out
 
 
 def _decode_staff_row(row: dict) -> dict:
+    """Googleスプレッドシートの1行分を、スタッフ1名分の辞書へ変換する(_encode_staff_rowの逆)。
+
+    (2026/12修正: min_workdays/max_workdaysの読み込みを、"16.0"のような小数点
+    付き文字列や、過去に書き込まれてしまった"nan"という文字列も安全に解釈できる
+    よう頑健化した。解釈できない値は例外を出さずNoneとして扱う(=嘱託以外の
+    通常のケースと同じ「未設定」扱いにする安全側フォールバック)。
+    """
     out: dict[str, Any] = {}
     for col in STAFF_COLUMNS:
         raw = row.get(col, "")
@@ -359,7 +381,14 @@ def _decode_staff_row(row: dict) -> dict:
         elif col == "has_skill" or col == "can_help":
             out[col] = str(raw).strip().upper() == "TRUE"
         elif col in ("min_workdays", "max_workdays"):
-            out[col] = int(raw) if raw not in ("", None) else None
+            if raw in ("", None):
+                out[col] = None
+            else:
+                try:
+                    f = float(raw)
+                    out[col] = None if f != f else int(f)
+                except (TypeError, ValueError):
+                    out[col] = None
         else:
             out[col] = raw if raw not in ("", None) else None
     return out
