@@ -23,9 +23,17 @@ st.set_page_config(page_title="眼鏡店シフト最適化", layout="wide")
 # ---------------------------------------------------------------------------
 def init_state():
     if "staff_df" not in st.session_state:
-        # Googleスプレッドシートに保存済みのスタッフ名簿があればそれを使い、
-        # 未設定・接続エラーの場合はデフォルトの名簿を使う。
-        loaded_staff_df = utils.load_staff_roster()
+        # Googleスプレッドシートに保存済みのスタッフ名簿があればそれを使う。
+        # (2026/12修正: 読み込みが例外で失敗した場合はデフォルト名簿を「表示」
+        # だけに使い、staff_roster_load_ok=False を立てて、Tab2の自動保存が
+        # このデフォルト名簿を誤ってシートへ書き戻さないようにする。保存データが
+        # 本当に0件だった場合(初回利用時など)は正常系としてデフォルト名簿を使う。)
+        try:
+            loaded_staff_df = utils.load_staff_roster()
+            st.session_state.staff_roster_load_ok = True
+        except Exception:
+            loaded_staff_df = None
+            st.session_state.staff_roster_load_ok = False
         st.session_state.staff_df = (
             loaded_staff_df if loaded_staff_df is not None and not loaded_staff_df.empty else utils.default_staff_df()
         )
@@ -883,6 +891,25 @@ with tab2:
     # 4. スタッフマスター設定(属性・勤務日数レンジ)
     # =========================================================================
     st.subheader("👥 スタッフマスター設定（属性・勤務日数レンジ）")
+
+    if not st.session_state.get("staff_roster_load_ok", True):
+        st.warning(
+            "⚠️ スタッフ名簿の読み込みに失敗しました。保存済みの内容を正しく確認できて"
+            "いないため、事故防止のためこの名簿の自動保存を一時停止しています"
+            "（下に表示されているのは暫定のデフォルト名簿で、実際の保存内容とは"
+            "異なる可能性があります）。下のボタンで再読み込みしてから編集してください。"
+        )
+        if st.button("🔄 スタッフ名簿の再読み込みを試す", key="staff_roster_retry"):
+            try:
+                _reloaded_staff_df = utils.load_staff_roster()
+                st.session_state.staff_roster_load_ok = True
+                if _reloaded_staff_df is not None and not _reloaded_staff_df.empty:
+                    st.session_state.staff_df = _reloaded_staff_df
+                st.rerun()
+            except Exception:
+                st.session_state.staff_roster_load_ok = False
+                st.warning("再読み込みにも失敗しました。しばらく時間をおいて再度お試しください。")
+
     st.caption(
         "社員区分・主所属店舗・測定/加工スキル保有・嘱託の最低勤務日数を編集できます。"
         "勤務可能店舗はパートの役割(A〜E)に応じて自動制限されます。"
@@ -986,11 +1013,16 @@ with tab2:
 
     # 変更があった場合のみGoogleスプレッドシートへ保存する(毎回の再実行での
     # 無駄な書き込みを避けるため、直前に保存した内容とのスナップショット比較で判定)。
-    _staff_df_for_save = st.session_state.staff_df
-    _prev_saved_staff_df = st.session_state.get("_staff_roster_last_saved")
-    if _prev_saved_staff_df is None or not _prev_saved_staff_df.equals(_staff_df_for_save):
-        utils.save_staff_roster(_staff_df_for_save)
-        st.session_state._staff_roster_last_saved = _staff_df_for_save.copy()
+    # (2026/12修正: 名簿の初回読み込みが失敗している間(staff_roster_load_ok=False)は、
+    # 画面に出ているのが暫定のデフォルト名簿である可能性があるため、保存を完全に
+    # スキップする。再読み込みが成功するまで、この画面を開いただけで実際の保存内容が
+    # デフォルト名簿で上書きされる事故を防ぐ。)
+    if st.session_state.get("staff_roster_load_ok", True):
+        _staff_df_for_save = st.session_state.staff_df
+        _prev_saved_staff_df = st.session_state.get("_staff_roster_last_saved")
+        if _prev_saved_staff_df is None or not _prev_saved_staff_df.equals(_staff_df_for_save):
+            utils.save_staff_roster(_staff_df_for_save)
+            st.session_state._staff_roster_last_saved = _staff_df_for_save.copy()
 
 
 # --- Tab3: シフト結果・警告 ---------------------------------------------------

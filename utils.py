@@ -407,13 +407,19 @@ def default_staff_df() -> pd.DataFrame:
 def load_staff_roster() -> pd.DataFrame | None:
     """Googleスプレッドシートに保存済みのスタッフ名簿を読み込む。
 
-    保存データが無い/接続エラーの場合は None を返す
-    (呼び出し側は default_staff_df() にフォールバックすること)。
+    保存データが無い場合は None を返す(呼び出し側は default_staff_df() に
+    フォールバックすること)。
+
+    (2026/12修正: 以前はここで接続エラー等の例外も握りつぶしてNoneを返して
+    いたため、「保存データが無い」場合と「一時的な読み込み失敗」が呼び出し側
+    から区別できなかった。これにより、読み込みが一時的に失敗しただけなのに
+    呼び出し側がデフォルト名簿にフォールバックし、Tab2の自動保存ロジックが
+    そのデフォルト名簿をそのままシートへ上書き保存してしまい、実際に保存
+    されていたスタッフの情報(蝦名さん追加分を含む)が消える事故が発生した。
+    例外はここで握りつぶさず呼び出し側(app.py)へ伝播させ、app.py側で
+    読み込み失敗時は自動保存を止めるようにした。)
     """
-    try:
-        return sheets_store.load_staff_roster()
-    except Exception:
-        return None
+    return sheets_store.load_staff_roster()
 
 
 def save_staff_roster(staff_df: pd.DataFrame) -> None:
