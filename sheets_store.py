@@ -377,7 +377,16 @@ def _decode_staff_row(row: dict) -> dict:
             except (TypeError, ValueError):
                 out[col] = []
         elif col in STAFF_DATE_COLUMNS:
-            out[col] = dt.date.fromisoformat(raw) if raw else None
+            # (2026/12修正: 壊れた行(例: ヘッダー行が誤ってデータ行として二重に
+            # 残ってしまった場合、raw="preferred_off_date"のような非日付文字列に
+            # なる)でここが無防備にdt.date.fromisoformat()を呼ぶと例外が飛び、
+            # load_staff_roster()全体が失敗して名簿がまるごとデフォルトへ
+            # 差し戻ってしまっていた。壊れた値は「未設定」として扱い、例外を
+            # 外へ出さないようにした。
+            try:
+                out[col] = dt.date.fromisoformat(raw) if raw else None
+            except (TypeError, ValueError):
+                out[col] = None
         elif col == "has_skill" or col == "can_help":
             out[col] = str(raw).strip().upper() == "TRUE"
         elif col in ("min_workdays", "max_workdays"):
@@ -394,28 +403,74 @@ def _decode_staff_row(row: dict) -> dict:
     return out
 
 
+def _col_letter(n: int) -> str:
+    """1始まりの列番号をA1記法の列アルファベットへ変換する(gspreadに依存しない自前実装)。"""
+    letters = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
 @st.cache_data(ttl=30, show_spinner=False)
 def load_staff_roster() -> pd.DataFrame | None:
     """保存済みのスタッフ名簿を読み込む。1件も無い場合はNoneを返す(=呼び出し側でデフォルト値を使う)。
 
     結果はキャッシュする(理由・ttl値はload_kyuka_logのコメントを参照)。
+
+    (2026/12修正: 複数セッションからの保存が競合してヘッダー行やデータ行が
+    シート上で二重になる事故が複数回発生した(save_staff_rosterのコメント参照)。
+    この状態でも名簿の読み込みが全滅しないよう、(1)staff_id列がヘッダー文字列
+    そのもの("staff_id")になっている行は明らかな紛れ込みとして読み飛ばし、
+    (2)1行単位の解釈に失敗しても他の行を道連れにせず読み飛ばし、(3)同じ
+    staff_idが複数回出てきた場合は後に書かれた行を正として1人1行に統合する、
+    という3段構えの防御を入れた。)
     """
     ws = _get_or_create_worksheet(STAFF_SHEET, STAFF_COLUMNS)
     df = _records_to_df(ws, STAFF_COLUMNS)
     if df.empty:
         return None
-    decoded_rows = [_decode_staff_row(r) for _, r in df.iterrows()]
-    return pd.DataFrame(decoded_rows, columns=STAFF_COLUMNS)
+    decoded_rows = []
+    for _, r in df.iterrows():
+        staff_id = str(r.get("staff_id", "")).strip()
+        if not staff_id or staff_id == "staff_id":
+            continue
+        try:
+            decoded_rows.append(_decode_staff_row(r))
+        except Exception:
+            continue
+    if not decoded_rows:
+        return None
+    result = pd.DataFrame(decoded_rows, columns=STAFF_COLUMNS)
+    result = result.drop_duplicates(subset=["staff_id"], keep="last").reset_index(drop=True)
+    return result
 
 
 def save_staff_roster(staff_df: pd.DataFrame) -> None:
-    """スタッフ名簿全体を上書き保存する(件数が少ないため全置換方式)。"""
+    """スタッフ名簿全体を上書き保存する(件数が少ないため全置換方式)。
+
+    (2026/12修正: 以前は ws.clear() → append_row(header) → append_rows(data) と
+    3回の別々のAPI呼び出しに分けて保存していた。この間に別セッションからの
+    保存が割り込むと、ヘッダー行やデータ行がシート上に二重に残ってしまう事故が
+    複数回発生し(そのたびに蝦名さん・沓名さんがプルダウンから消える不具合に
+    つながった)、呼び出しを1回のupdate()にまとめることで競合が入り込む隙を
+    大幅に減らした。新しい名簿が前回より行数が減った場合に備えて、はみ出した
+    古い行も明示的にクリアする。)
+    """
     ws = _get_or_create_worksheet(STAFF_SHEET, STAFF_COLUMNS)
     rows = [_encode_staff_row(r.to_dict()) for _, r in staff_df.iterrows()]
-    ws.clear()
-    ws.append_row(STAFF_COLUMNS)
-    if rows:
-        ws.append_rows(rows, value_input_option="RAW")
+    all_rows = [STAFF_COLUMNS] + rows
+    new_row_count = len(all_rows)
+
+    try:
+        prev_row_count = len(ws.get_all_values())
+    except Exception:
+        prev_row_count = 0
+
+    end_col = _col_letter(len(STAFF_COLUMNS))
+    ws.update(f"A1:{end_col}{new_row_count}", all_rows, value_input_option="RAW")
+    if prev_row_count > new_row_count:
+        ws.batch_clear([f"A{new_row_count + 1}:{end_col}{prev_row_count}"])
     load_staff_roster.clear()
 
 
